@@ -88,6 +88,26 @@ fn format_node_list_detailed(nodes: &Vec<&AstNode>, is_unstable: bool) -> String
     format!("{} nodes {} {}", nodes.len(), range, summary)
 }
 
+/// Describes a node of the merge for the logs: its type and its lines in the revisions where it is
+/// present. (When resolving the conflicts of a line-based merge, these are the lines of the
+/// revisions reconstructed from that merge, not of the original files.)
+fn describe_leader<'a>(leader: &Leader<'a>, class_mapping: &ClassMapping<'a>) -> String {
+    let lines = [Revision::Base, Revision::Left, Revision::Right]
+        .into_iter()
+        .filter_map(|rev| {
+            class_mapping.node_at_rev(leader, rev).map(|node| {
+                let (start, end) = (node.start_point.row + 1, node.end_point.row + 1);
+                if start == end {
+                    format!("{rev} L{start}")
+                } else {
+                    format!("{rev} L{start}-L{end}")
+                }
+            })
+        })
+        .join(", ");
+    format!("'{}' ({lines})", leader.grammar_name())
+}
+
 /// An internal structure to map a parent and a predecessor to a possible successor in each revision
 struct SuccessorMap<'a> {
     multimap: HashMap<PCSNode<'a>, MultiMap<PCSNode<'a>, (Revision, PCSNode<'a>)>>,
@@ -133,6 +153,10 @@ struct VisitingState<'a> {
     visited_nodes: HashSet<Leader<'a>>,
     pub textual_merge_time: std::time::Duration,
     pub diffy_calls: usize,
+    /// Whether the subtree being built is only built to check whether it was modified
+    /// (see [`TreeBuilder::commutatively_merge_lists`]): the fallbacks that happen there are
+    /// logged as such, as they do not necessarily end up in the merged tree. Only used for logging.
+    speculative: bool,
 }
 
 impl VisitingState<'_> {
@@ -172,6 +196,7 @@ impl<'a, 'b> TreeBuilder<'a, 'b> {
             visited_nodes: HashSet::new(),
             textual_merge_time: std::time::Duration::ZERO,
             diffy_calls: 0,
+            speculative: false,
         };
 
         let mut log_state = if self.print_chunks { Some(LogState::default()) } else { None };
@@ -261,6 +286,17 @@ impl<'a, 'b> TreeBuilder<'a, 'b> {
             parents_to_recompute.iter().format(", ")
         );
 
+        if !parents_to_recompute.is_empty() {
+            info!(
+                "[LOCAL FALLBACK] node(s) deleted on one side and modified on the other are missing \
+                from the merged tree: line-based merge of their parent(s) {}",
+                parents_to_recompute
+                    .iter()
+                    .map(|leader| describe_leader(leader, self.class_mapping))
+                    .join(", ")
+            );
+        }
+
         Ok(merged_tree.force_line_based_fallback_on_specific_nodes(
             &parents_to_recompute,
             self.class_mapping,
@@ -339,6 +375,10 @@ impl<'a, 'b> TreeBuilder<'a, 'b> {
                                     has_conflict: false,
                             },
                             TextualMergeResult::Conflict(conflict_content) => {
+                                info!(
+                                    "[SEMI] textual (diff3) conflict in the truncated node {}",
+                                    describe_leader(&leader, self.class_mapping)
+                                );
                                 MergedTree::TextuallyMerged {
                                     node: leader,
                                     content: conflict_content,
@@ -358,6 +398,11 @@ impl<'a, 'b> TreeBuilder<'a, 'b> {
                         }
 
                         //node not in base but left and right differ
+                        info!(
+                            "[SEMI] add/add conflict: the truncated node {} was added with different \
+                            contents in Left and Right",
+                            describe_leader(&leader, self.class_mapping)
+                        );
                         return Ok(MergedTree::Conflict {
                             base: vec![], 
                             left: vec![left_node],
@@ -371,8 +416,9 @@ impl<'a, 'b> TreeBuilder<'a, 'b> {
                     } else if let Some(_) = self.class_mapping.node_at_rev(&leader, Revision::Right) {
                         Revision::Right
                     } else {
-                        debug!(
-                            "[WARN] Truncated node {:?} has revision set {:?} but no mapped nodes.",
+                        info!(
+                            "[SEMI] [WARN] Truncated node {:?} has revision set {:?} but no mapped nodes \
+                            in Left or Right: it is removed.",
                             leader.grammar_name(),
                             revisions
                         );
@@ -458,7 +504,12 @@ impl<'a, 'b> TreeBuilder<'a, 'b> {
             match cursor.len() {
                 0 => {
                     // unexpected, this is a nasty conflict, fallback to line_based!
-                    return self.commutative_or_line_based_local_fallback(node, visiting_state, log_state);
+                    return self.commutative_or_line_based_local_fallback(
+                        node,
+                        visiting_state,
+                        log_state,
+                        "no successor found among its children",
+                    );
                 }
                 1 => {
                     // only a single successor, great
@@ -479,8 +530,12 @@ impl<'a, 'b> TreeBuilder<'a, 'b> {
                     }
                     if seen_nodes.contains(&current_child) {
                         // there is a loop of children: abort and fall back on line diffing
-                        let line_diff =
-                            self.commutative_or_line_based_local_fallback(node, visiting_state, log_state);
+                        let line_diff = self.commutative_or_line_based_local_fallback(
+                            node,
+                            visiting_state,
+                            log_state,
+                            "loop in the order of its children",
+                        );
                         return line_diff;
                     }
 
@@ -506,8 +561,12 @@ impl<'a, 'b> TreeBuilder<'a, 'b> {
                     let Ok(child_result_tree) = subtree else {
                         // we failed to build the result tree for a child of this node, because of a nasty conflict.
                         // We fall back on line diffing
-                        let line_diff =
-                            self.commutative_or_line_based_local_fallback(node, visiting_state, log_state);
+                        let line_diff = self.commutative_or_line_based_local_fallback(
+                            node,
+                            visiting_state,
+                            log_state,
+                            "one of its children could not be merged",
+                        );
                         return line_diff;
                     };
                     children.push(child_result_tree);
@@ -529,8 +588,12 @@ impl<'a, 'b> TreeBuilder<'a, 'b> {
                         &mut seen_nodes,
                         visiting_state,
                     ) else {
-                        let line_based =
-                            self.commutative_or_line_based_local_fallback(node, visiting_state, log_state);
+                        let line_based = self.commutative_or_line_based_local_fallback(
+                            node,
+                            visiting_state,
+                            log_state,
+                            "a conflict among its children could not be delimited",
+                        );
                         return line_based;
                     };
 
@@ -613,7 +676,12 @@ impl<'a, 'b> TreeBuilder<'a, 'b> {
                 "{pad}{}",
                 non_base_nodes.difference(&seen_nodes).format(", ")
             );
-            return self.commutative_or_line_based_local_fallback(node, visiting_state, log_state);
+            return self.commutative_or_line_based_local_fallback(
+                node,
+                visiting_state,
+                log_state,
+                "some of its children absent from the base were not placed",
+            );
         }
 
         // check that all base nodes that were not visited (deleted on one side) have not been changed on the other side
@@ -843,10 +911,20 @@ impl<'a, 'b> TreeBuilder<'a, 'b> {
         node: PCSNode<'a>,
         visiting_state: &mut VisitingState<'a>,
         log_state: &mut Option<LogState<'a>>,
+        reason: &str,
     ) -> Result<MergedTree<'a>, String> {
         let pad = visiting_state.indentation();
         debug!("{pad}{node} commutative_or_line_based_local_fallback");
+        let speculative = if visiting_state.speculative {
+            " [speculative: only used to check whether a deleted element was modified]"
+        } else {
+            ""
+        };
         let PCSNode::Node { node, .. } = node else {
+            info!(
+                "[LOCAL FALLBACK] {reason} at the virtual root: no local fallback is possible, \
+                the tree construction fails{speculative}"
+            );
             return Err(format!(
                 "impossible to do a line-based local fallback for a virtual PCS node {node}"
             ));
@@ -856,8 +934,16 @@ impl<'a, 'b> TreeBuilder<'a, 'b> {
             && let Ok(commutative_merge) =
                 self.commutatively_merge_children(&node, commutative_parent, visiting_state, log_state)
         {
+            info!(
+                "[LOCAL FALLBACK] {reason} in {}: its children are merged commutatively{speculative}",
+                describe_leader(&node, self.class_mapping)
+            );
             Ok(MergedTree::new_mixed(node, commutative_merge))
         } else {
+            info!(
+                "[LOCAL FALLBACK] {reason} in {}: line-based merge of this node{speculative}",
+                describe_leader(&node, self.class_mapping)
+            );
             Ok(MergedTree::line_based_local_fallback_for_revnode(
                 node,
                 self.class_mapping,
@@ -876,7 +962,7 @@ impl<'a, 'b> TreeBuilder<'a, 'b> {
         trimmed_left_delim: &'c str,
         trimmed_right_delim: &'c str,
     ) -> impl Iterator<Item = Leader<'a>> {
-        slice
+        let leaders = slice
             .iter()
             .filter(move |n| {
                 let trimmed = n.source.trim();
@@ -884,9 +970,16 @@ impl<'a, 'b> TreeBuilder<'a, 'b> {
                     && trimmed != trimmed_left_delim
                     && trimmed != trimmed_right_delim
             })
-            .map(move |n| self.class_mapping.map_to_leader(RevNode::new(revision, n)))
-            .collect::<std::collections::HashSet<_>>()
-            .into_iter()
+            .map(move |n| self.class_mapping.map_to_leader(RevNode::new(revision, n)));
+        if self.semistructured_strategy.is_some() {
+            // Several nodes can map to the same leader: keep only the first occurrence of each,
+            // preserving the order of the children. (Deduplicating through a `HashSet` would also
+            // shuffle them, making the merge output depend on the hasher's random seed.)
+            Either::Left(leaders.unique())
+        } else {
+            // upstream Mergiraf: no deduplication
+            Either::Right(leaders)
+        }
     }
 
     /// Collects examples of separators with the surrounding whitespace
@@ -989,6 +1082,7 @@ impl<'a, 'b> TreeBuilder<'a, 'b> {
         // check which right removed elements have been modified on the left-hand side,
         // in which case they should be kept
         let mut removed_visiting_state = visiting_state.clone();
+        removed_visiting_state.speculative = true;
         let mut temp_log_for_removed: Option<LogState<'a>> = None;
         let right_removed_content: Vec<_> = right_removed
             .into_iter()
@@ -1013,14 +1107,19 @@ impl<'a, 'b> TreeBuilder<'a, 'b> {
             .map(|(revnode, _)| revnode)
             .collect();
 
-        let merged_set: HashSet<_> = left_leaders
-            .iter()
-            .filter(|n| !right_removed_and_not_modified.contains(n))
-            .copied()
-            .chain(right_leaders.difference(&base_leaders).copied())
-            .collect();
-
         let merged: Vec<_> = if self.semistructured_strategy.is_some() {
+            // The merged elements, in a deterministic order: the left elements that were not
+            // removed on the right, followed by the elements added on the right.
+            // Collecting them into a `HashSet` instead would make the order (and so the merge
+            // output) depend on the hasher's random seed, i.e. vary from one run to the next.
+            let mut seen = FxHashSet::default();
+            let merged_in_order: Vec<Leader<'a>> = left_seq
+                .iter()
+                .filter(|n| !right_removed_and_not_modified.contains(n))
+                .chain(right_seq.iter().filter(|n| !base_leaders.contains(n)))
+                .copied()
+                .filter(|n| seen.insert(*n))
+                .collect();
 
             let to_pos_map = |seq: &Vec<Leader<'a>>| -> HashMap<Leader<'a>, usize> {
                 let mut m = HashMap::with_capacity(seq.len());
@@ -1034,7 +1133,8 @@ impl<'a, 'b> TreeBuilder<'a, 'b> {
             let pos_l = to_pos_map(&left_seq);
             let pos_b = to_pos_map(&base_seq);
 
-            let mut v: Vec<_> = merged_set.iter().copied().collect();
+            // the sort is stable, so any ties keep the deterministic order above
+            let mut v = merged_in_order;
 
             v.sort_by_key(|l| {(
                 pos_r.get(l).copied().unwrap_or(usize::MAX),
@@ -1044,7 +1144,21 @@ impl<'a, 'b> TreeBuilder<'a, 'b> {
 
             v
         } else {
-            merged_set.into_iter().collect()
+            // upstream Mergiraf: apply the symmetric difference between the base and right lists
+            // to the left list
+            let left_added: HashSet<_> = left_seq
+                .iter()
+                .filter(|x| !base_leaders.contains(x))
+                .collect();
+            let right_added = right_seq
+                .iter()
+                .filter(|x| !base_leaders.contains(x) && !left_added.contains(x));
+            left_seq
+                .iter()
+                .filter(|n| !right_removed_and_not_modified.contains(n))
+                .chain(right_added)
+                .copied()
+                .collect()
         };
 
         debug!("{pad}merged leaders: {}", merged.iter().format(", "));

@@ -1,6 +1,6 @@
 use std::{path::Path, thread, time::Instant};
 
-use log::debug;
+use log::{debug, info};
 
 use crate::{
     ast::AstNode,
@@ -59,13 +59,13 @@ pub fn three_way_merge<'a>(
         &base_left_matching,
         &base_right_matching,
         &left_right_matching,
+        semistructured.is_some(),
     );
 
-    class_mapping.populate_from_ast(Revision::Base, base);
-    class_mapping.populate_from_ast(Revision::Left, left);
-    class_mapping.populate_from_ast(Revision::Right, right);
-
-    if semistructured.is_some(){
+    if semistructured.is_some() {
+        class_mapping.populate_from_ast(Revision::Base, base);
+        class_mapping.populate_from_ast(Revision::Left, left);
+        class_mapping.populate_from_ast(Revision::Right, right);
         class_mapping.unify_concurrent_additions();
     }
 
@@ -180,9 +180,14 @@ fn create_class_mapping<'a>(
     base_left_matching: &DetailedMatching<'a>,
     base_right_matching: &DetailedMatching<'a>,
     left_right_matching: &DetailedMatching<'a>,
+    semistructured: bool,
 ) -> ClassMapping<'a> {
     let start = Instant::now();
-    let mut class_mapping = ClassMapping::new();
+    let mut class_mapping = if semistructured {
+        ClassMapping::new_semistructured()
+    } else {
+        ClassMapping::new()
+    };
     class_mapping.add_matching(
         &base_left_matching.exact,
         Revision::Base,
@@ -305,7 +310,11 @@ fn build_tree<'a>(
 ) -> MergedTree<'a> {
     let start: Instant = Instant::now();
     let tree_builder = TreeBuilder::new(cleaned_changeset, base_changeset, class_mapping, settings, print_chunks, semistructured);
-    let merged_tree = tree_builder.build_tree().unwrap_or_else(|_| {
+    let merged_tree = tree_builder.build_tree().unwrap_or_else(|err| {
+        info!(
+            "[FALLBACK] the merged tree could not be built ({err}): \
+            the whole file is merged line-based instead"
+        );
         let line_based = line_based_merge_parsed(base.source, left.source, right.source, settings);
         MergedTree::LineBasedMerge {
             node: class_mapping.map_to_leader(RevNode::new(Revision::Base, base)),

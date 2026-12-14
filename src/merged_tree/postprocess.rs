@@ -1,7 +1,7 @@
 use std::iter::zip;
 
 use itertools::Itertools;
-use log::debug;
+use log::{debug, info};
 use regex::Regex;
 
 use crate::{
@@ -187,6 +187,23 @@ fn highlight_duplicate_signatures<'a>(
                             class_mapping,
                             separator_example,
                             conflict_add_separator,
+                        );
+
+                        info!(
+                            "[DUPLICATE SIGNATURE] {} elements with the same signature in {}: {}: {}",
+                            cluster.len(),
+                            commutative_parent.parent_type(),
+                            signature,
+                            if happy_path {
+                                "they are isomorphic, so they are deduplicated"
+                            } else if merged
+                                .iter()
+                                .any(|tree| matches!(tree, MergedTree::Conflict { .. }))
+                            {
+                                "a conflict is created"
+                            } else {
+                                "they are isomorphic in Left and Right, so they are kept as they are"
+                            }
                         );
 
                         if !happy_path {

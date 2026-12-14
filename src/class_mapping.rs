@@ -117,12 +117,24 @@ pub struct ClassMapping<'a> {
     representatives: FxHashMap<Leader<'a>, FxHashMap<Revision, RevNode<'a>>>,
     exact_matchings: FxHashMap<Leader<'a>, i8>,
     empty_repr: FxHashMap<Revision, RevNode<'a>>, // stays empty (only there for ownership purposes)
+    /// Whether this class mapping is used for a semistructured merge. In that case, matchings
+    /// are added by merging whole classes (see [`Self::unify_nodes`]), as the semistructured
+    /// fork does. Otherwise they are added exactly as in upstream Mergiraf.
+    semistructured: bool,
 }
 
 impl<'a> ClassMapping<'a> {
     /// Creates an empty class mapping.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Creates an empty class mapping for a semistructured merge.
+    pub fn new_semistructured() -> Self {
+        Self {
+            semistructured: true,
+            ..Self::default()
+        }
     }
 
     /// Adds a matching to the mapping. The `from_rev` indicates the revision that's on the left hand side of the mapping.
@@ -157,13 +169,41 @@ impl<'a> ClassMapping<'a> {
                 // and that the parents of both nodes need to be matched together.
                 continue;
             }
-            self.unify_nodes(left_rev_node, right_rev_node);
-            if is_exact {
-                let leader = self.map_to_leader(left_rev_node);
-                if !self.representatives.get(&leader).unwrap().contains_key(&to_rev) {
+            if self.semistructured {
+                // semistructured fork
+                self.unify_nodes(left_rev_node, right_rev_node);
+                if is_exact {
+                    let leader = self.map_to_leader(left_rev_node);
+                    if !self.representatives.get(&leader).unwrap().contains_key(&to_rev) {
+                        let exacts = self.exact_matchings.entry(leader).or_default();
+                        *exacts += 1;
+                    }
+                }
+            } else {
+                // upstream Mergiraf
+                let leader_left = self
+                    .map
+                    .get(&right_rev_node)
+                    .map_or(&right_rev_node, |leader| &leader.0);
+                let leader_right = self
+                    .map
+                    .get(&left_rev_node)
+                    .map_or(&left_rev_node, |leader| &leader.0);
+                let leader = Leader(if leader_left.rev < leader_right.rev {
+                    *leader_left
+                } else {
+                    *leader_right
+                });
+                self.map.insert(left_rev_node, leader);
+                self.map.insert(right_rev_node, leader);
+                let repr = self.representatives.entry(leader).or_default();
+                // keep track of exact matchings
+                if is_exact && !repr.contains_key(&to_rev) {
                     let exacts = self.exact_matchings.entry(leader).or_default();
                     *exacts += 1;
                 }
+                repr.insert(to_rev, right_rev_node);
+                repr.insert(from_rev, left_rev_node);
             }
         }
     }

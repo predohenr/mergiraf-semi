@@ -149,6 +149,7 @@ pub static SUPPORTED_LANGUAGES: LazyLock<Vec<LangProfile>> = LazyLock::new(|| {
                     "field_declaration",
                     vec![vec![Field("declarator"), Field("name")]],
                 ),
+                // added by the semistructured fork: only used in semistructured merge
                 signature(
                     "constructor_declaration",
                     vec![
@@ -164,7 +165,8 @@ pub static SUPPORTED_LANGUAGES: LazyLock<Vec<LangProfile>> = LazyLock::new(|| {
                             ChildType("identifier"),
                         ],
                     ],
-                ),
+                )
+                .semistructured_only(),
                 signature(
                     "method_declaration",
                     vec![

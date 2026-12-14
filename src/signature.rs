@@ -46,18 +46,6 @@ enum AstNodeEquiv<'a, 'b> {
 
 impl<'b> AstNodeEquiv<'_, 'b> {
     /// Unified interface to fetch children by field name on either an original tree or a merged one
-    pub(crate) fn to_static(self) -> AstNodeEquiv<'static, 'static> {
-        match self {
-            AstNodeEquiv::Original(node) => AstNodeEquiv::Tmp(Box::leak(
-                node.unindented_source().to_string().into_boxed_str(),
-            )),
-            AstNodeEquiv::Merged(tree) => AstNodeEquiv::Tmp(Box::leak(
-                tree.to_string().into_boxed_str(),
-            )),
-            AstNodeEquiv::Tmp(s) => AstNodeEquiv::Tmp(Box::leak(s.to_string().into_boxed_str())),
-        }
-    }
-    
     fn children_by_field_name(
         &self,
         field_name: &str,
@@ -82,8 +70,12 @@ impl<'b> AstNodeEquiv<'_, 'b> {
                     .filter(|child| child.field_name(class_mapping) == Some(field_name))
                     .map(Self::Merged)
                     .collect(),
-                MergedTree::LineBasedMerge {node, .. }
-                | MergedTree::TextuallyMerged { node, .. } => {
+                // In structured merge, the children of a line-based merge are not looked into,
+                // as in upstream Mergiraf. The semistructured fork looks into them (in both cases).
+                MergedTree::LineBasedMerge { node, .. }
+                | MergedTree::TextuallyMerged { node, .. }
+                    if node.as_representative().node.is_semistructured() =>
+                {
                     let representative = class_mapping.node_at_rev(node, Revision::Left)
                         .or_else(|| class_mapping.node_at_rev(node, Revision::Right))
                         .or_else(|| class_mapping.node_at_rev(node, Revision::Base))
@@ -92,6 +84,8 @@ impl<'b> AstNodeEquiv<'_, 'b> {
                     Self::Original(representative).children_by_field_name(field_name, class_mapping)
                 }
                 MergedTree::Conflict { .. }
+                | MergedTree::LineBasedMerge { .. }
+                | MergedTree::TextuallyMerged { .. }
                 | MergedTree::CommutativeChildSeparator { .. } => Vec::new(),
             },
 
@@ -308,6 +302,10 @@ pub struct SignatureDefinition {
     pub node_type: &'static str,
     // The list of paths to take into account when extracting the signature
     pub paths: Vec<AstPath>,
+    /// Whether this signature only applies to semistructured merge. Such signatures were added
+    /// by the semistructured fork and are ignored in structured merge, which therefore keeps the
+    /// signatures of upstream Mergiraf.
+    pub semistructured_only: bool,
 }
 
 /// Helper to ease declaring signatures in `supported_langs.rs`
@@ -315,15 +313,18 @@ pub fn signature(node_type: &'static str, paths: Vec<Vec<PathStep>>) -> Signatur
     SignatureDefinition {
         node_type,
         paths: paths.into_iter().map(|steps| AstPath { steps }).collect(),
+        semistructured_only: false,
     }
 }
 
-impl Signature<'_, '_> {
-    pub(crate) fn to_static(&self) -> Signature<'static, 'static> {
+impl<'s> Signature<'s, 's> {
+    /// Builds a signature from parts extracted with
+    /// [`SignatureDefinition::extract_signature_parts_from_ts_node`].
+    pub(crate) fn from_source_parts(parts: &[Vec<&'s str>]) -> Self {
         Signature(
-            self.0
+            parts
                 .iter()
-                .map(|v| v.iter().map(|x| x.to_static()).collect())
+                .map(|part| part.iter().map(|text| AstNodeEquiv::Tmp(text)).collect())
                 .collect(),
         )
     }
@@ -332,6 +333,13 @@ impl Signature<'_, '_> {
 impl SignatureDefinition {
     pub fn new(node_type: &'static str, paths: Vec<Vec<PathStep>>) -> Self {
         signature(node_type, paths)
+    }
+
+    /// Restricts this signature to semistructured merge (see [`Self::semistructured_only`]).
+    #[must_use]
+    pub fn semistructured_only(mut self) -> Self {
+        self.semistructured_only = true;
+        self
     }
 
     /// Extracts a signature for the supplied original node
@@ -351,12 +359,16 @@ impl SignatureDefinition {
         self.extract_internal(AstNodeEquiv::Merged(node), class_mapping)
     }
 
-    /// Extracts a signature from a brute tree-sitter node and its corresponding text.
-    pub(crate) fn extract_signature_from_ts_node<'b>(
+    /// Extracts the parts of a signature from a brute tree-sitter node, as slices of its source.
+    ///
+    /// This is used for nodes that get truncated into textual leaves in semistructured mode:
+    /// once truncated, their children are gone and the signature can no longer be computed from
+    /// the [`AstNode`], so it is extracted once while the tree-sitter node is still available.
+    pub(crate) fn extract_signature_parts_from_ts_node<'s>(
         &self,
-        node: &Node<'b>,
-        source: &'b str,
-    ) -> Signature<'b, 'b> {
+        node: &Node<'_>,
+        source: &'s str,
+    ) -> Vec<Vec<&'s str>> {
         let mut signature_parts = Vec::new();
 
         for path_part in &self.paths {
@@ -399,14 +411,13 @@ impl SignatureDefinition {
                 current_nodes = next_nodes;
             }
 
-            let mut part = Vec::new();
-            for final_node in current_nodes {
-                let range = final_node.byte_range();
-                part.push(AstNodeEquiv::Tmp(&source[range]));
-            }
+            let part = current_nodes
+                .into_iter()
+                .map(|final_node| &source[final_node.byte_range()])
+                .collect();
             signature_parts.push(part);
         }
-        Signature(signature_parts)
+        signature_parts
     }
 
     /// Extracts a signature for the supplied node

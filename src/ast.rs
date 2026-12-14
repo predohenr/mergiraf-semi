@@ -20,7 +20,6 @@ use tree_sitter::{
 use typed_arena::Arena;
 
 use crate::{
-    debug,
     lang_profile::{CommutativeParent, LangProfile, ParentType},
     signature::{Signature, SignatureDefinition},
 };
@@ -67,6 +66,15 @@ pub struct AstNode<'a> {
     dfs: UnsafeCell<Option<&'a [&'a Self]>>,
     /// The language this node was parsed from
     pub lang_profile: &'a LangProfile,
+    /// For node types listed in [`LangProfile::truncation_node_kinds`] that have a signature
+    /// definition: the parts of the signature, extracted once from the tree-sitter node when the
+    /// tree is built. Once such a node is truncated into a textual leaf, its children are gone, so
+    /// this is what [`Self::signature`] uses instead of re-parsing the source.
+    truncation_signature_parts: Option<Vec<Vec<&'a str>>>,
+    /// Whether this tree was parsed for a semistructured merge. This enables the settings of the
+    /// language profile that only apply to semistructured merge (such as
+    /// [`SignatureDefinition::semistructured_only`]), so that structured merge behaves as upstream.
+    semistructured: bool,
 }
 
 impl<'a> AstNode<'a> {
@@ -79,7 +87,38 @@ impl<'a> AstNode<'a> {
         semistructured: bool,
     ) -> Result<&'a Self, String> {
         let mut next_node_id = 1;
-        let root = Self::parse_root(source, None, lang_profile, arena, &mut next_node_id, semistructured)?;
+        let root = Self::parse_root(
+            source,
+            None,
+            lang_profile,
+            arena,
+            &mut next_node_id,
+            semistructured,
+            semistructured,
+        )?;
+        root.internal_precompute_root_dfs(ref_arena);
+        Ok(root)
+    }
+
+    /// Parses a full tree (without truncating any node) for a merge in the given mode:
+    /// the semistructured-only settings of the language profile apply if `semistructured` is set.
+    pub fn parse_without_truncation(
+        source: &'a str,
+        lang_profile: &'a LangProfile,
+        arena: &'a Arena<Self>,
+        ref_arena: &'a Arena<&'a Self>,
+        semistructured: bool,
+    ) -> Result<&'a Self, String> {
+        let mut next_node_id = 1;
+        let root = Self::parse_root(
+            source,
+            None,
+            lang_profile,
+            arena,
+            &mut next_node_id,
+            false,
+            semistructured,
+        )?;
         root.internal_precompute_root_dfs(ref_arena);
         Ok(root)
     }
@@ -93,6 +132,7 @@ impl<'a> AstNode<'a> {
         lang_profile: &'a LangProfile,
         arena: &'a Arena<Self>,
         next_node_id: &mut usize,
+        truncate: bool,
         semistructured: bool,
     ) -> Result<&'a Self, String> {
         let mut parser = Parser::new();
@@ -124,6 +164,7 @@ impl<'a> AstNode<'a> {
             &node_id_to_injection_lang,
             &node_id_to_commutative_parent,
             Some(range_for_root),
+            truncate,
             semistructured,
         )
     }
@@ -219,13 +260,20 @@ impl<'a> AstNode<'a> {
         node_id_to_injection_lang: &FxHashMap<usize, &'static LangProfile>,
         node_id_to_commutative_parent: &FxHashMap<usize, &'a CommutativeParent>,
         range_for_root: Option<Range<usize>>,
+        truncate: bool,
         semistructured: bool,
     ) -> Result<&'a Self, String> {
         let field_name = cursor.field_name();
         let node = cursor.node();
         let grammar_name = node.grammar_name();
 
-        if semistructured && lang_profile.truncation_node_kinds.contains(grammar_name) {
+        let truncation_signature_parts = if semistructured {
+            Self::truncation_signature_parts(&node, global_source, lang_profile, grammar_name)
+        } else {
+            None
+        };
+
+        if truncate && lang_profile.truncation_node_kinds.contains(grammar_name) {
             let range = node.byte_range();
             let local_source = &global_source[range.start..range.end];
 
@@ -249,6 +297,8 @@ impl<'a> AstNode<'a> {
                 commutative_parent: None,
                 dfs: UnsafeCell::new(None),
                 lang_profile,
+                truncation_signature_parts,
+                semistructured,
             });
             *next_node_id += 1;
             return Ok(result);
@@ -272,6 +322,7 @@ impl<'a> AstNode<'a> {
                 injection_lang,
                 arena,
                 next_node_id,
+                truncate,
                 semistructured,
             ) {
                 children.push(injected_root);
@@ -289,6 +340,7 @@ impl<'a> AstNode<'a> {
                     node_id_to_injection_lang,
                     node_id_to_commutative_parent,
                     None,
+                    truncate,
                     semistructured,
                 )?;
                 children.push(child);
@@ -379,6 +431,8 @@ impl<'a> AstNode<'a> {
                     commutative_parent: None,
                     dfs: UnsafeCell::new(None),
                     lang_profile,
+                    truncation_signature_parts: None,
+                    semistructured,
                 }));
                 *next_node_id += 1;
                 offset += line.len() + 1;
@@ -426,10 +480,28 @@ impl<'a> AstNode<'a> {
             commutative_parent,
             dfs: UnsafeCell::new(None),
             lang_profile,
+            truncation_signature_parts,
+            semistructured,
         });
         *next_node_id += 1;
         result.internal_set_parent_on_children();
         Ok(result)
+    }
+
+    /// Extracts the signature parts of a node whose type can be truncated (see
+    /// [`LangProfile::truncation_node_kinds`]) while its tree-sitter node is still available.
+    fn truncation_signature_parts(
+        node: &tree_sitter::Node<'_>,
+        global_source: &'a str,
+        lang_profile: &LangProfile,
+        grammar_name: &str,
+    ) -> Option<Vec<Vec<&'a str>>> {
+        if !lang_profile.truncation_node_kinds.contains(grammar_name) {
+            return None;
+        }
+        lang_profile
+            .find_signature_definition_by_grammar_name(grammar_name, true)
+            .map(|definition| definition.extract_signature_parts_from_ts_node(node, global_source))
     }
 
     fn internal_set_parent_on_children(&'a self) {
@@ -568,10 +640,15 @@ impl<'a> AstNode<'a> {
         self.commutative_parent
     }
 
+    /// Whether this node was parsed for a semistructured merge.
+    pub(crate) fn is_semistructured(&self) -> bool {
+        self.semistructured
+    }
+
     /// The signature definition associated with this node.
     pub fn signature_definition(&self) -> Option<&SignatureDefinition> {
         self.lang_profile
-            .find_signature_definition_by_grammar_name(self.grammar_name)
+            .find_signature_definition_by_grammar_name(self.grammar_name, self.semistructured)
     }
 
     /// Checks whether a node is isomorphic to another,
@@ -694,6 +771,7 @@ impl<'a> AstNode<'a> {
                 byte_range: node.byte_range.clone(),
                 parent: UnsafeCell::new(None),
                 dfs: UnsafeCell::new(None),
+                truncation_signature_parts: node.truncation_signature_parts.clone(),
                 ..*node
             });
             result.internal_set_parent_on_children();
@@ -951,37 +1029,12 @@ impl<'a> AstNode<'a> {
     pub(crate) fn signature(&'a self) -> Option<Signature<'a, 'a>> {
         let definition = self.signature_definition()?;
 
-        if self.children.is_empty() && self.lang_profile.truncation_node_kinds.contains(self.grammar_name) {
-            let global_source = self.root().source;
-            let mut parser = Parser::new();
-
-            if parser.set_language(&self.lang_profile.language).is_err() {
-                debug!("[AST DEBUG] Failed to set language for re-parsing.");
-                return None;
+        // A truncated node is a leaf, so its signature cannot be extracted from its (absent)
+        // children: use the parts extracted from the tree-sitter node when the tree was built.
+        if self.children.is_empty() {
+            if let Some(parts) = &self.truncation_signature_parts {
+                return Some(Signature::from_source_parts(parts));
             }
-
-            if let Some(tree) = parser.parse(global_source, None) {
-                let root = tree.root_node();
-
-                let Some(target) = root.descendant_for_byte_range(self.byte_range.start, self.byte_range.end) else {
-                    debug!("[AST DEBUG] Could not find a descendant for the given byte range.");
-                    return None;
-                };
-
-                if target.start_byte() != self.byte_range.start || target.end_byte() != self.byte_range.end {
-                    debug!("[AST DEBUG] Found node does not match the exact byte range.");
-                    return None;
-                }
-
-                let temp_sig = definition.extract_signature_from_ts_node(&target, global_source);
-                
-                debug!("[AST DEBUG] Extracted Signature (with descendant_for_byte_range): {}", temp_sig);
-
-                let static_sig = temp_sig.to_static();
-                return Some(unsafe { std::mem::transmute(static_sig) });
-            }
-          
-            return None;
         }
 
         Some(definition.extract_signature_from_original_node(self))
@@ -997,8 +1050,13 @@ impl Hash for AstNode<'_> {
         self.id.hash(state);
         self.grammar_name.hash(state);
         self.byte_range.hash(state);
-        self.start_point.hash(state);
-        self.end_point.hash(state);
+        // The start/end points were added by the semistructured fork. They are only taken into
+        // account in that mode, so that hashing (and so the iteration order of hash maps keyed by
+        // nodes) stays exactly as in upstream Mergiraf in structured mode.
+        if self.semistructured {
+            self.start_point.hash(state);
+            self.end_point.hash(state);
+        }
     }
 }
 
@@ -1009,8 +1067,8 @@ impl PartialEq for AstNode<'_> {
             && self.grammar_name == other.grammar_name
             && self.lang_profile == other.lang_profile
             && self.byte_range == other.byte_range
-            && self.start_point == other.start_point
-            && self.end_point == other.end_point
+            && (!self.semistructured
+                || (self.start_point == other.start_point && self.end_point == other.end_point))
     }
 }
 
@@ -1204,6 +1262,7 @@ mod tests {
             children: node_2.children.to_owned(),
             field_to_children: FxHashMap::default(),
             byte_range: node_2.byte_range.to_owned(),
+            truncation_signature_parts: node_2.truncation_signature_parts.clone(),
             ..*node_2
         };
 

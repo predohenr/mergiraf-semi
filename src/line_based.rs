@@ -48,6 +48,7 @@ pub(crate) fn line_based_merge_with_duplicate_signature_detection(
     contents_right: &str,
     settings: &DisplaySettings,
     lang_profile: &LangProfile,
+    semistructured: bool,
 ) -> (ParsedMerge<'static>, MergeResult) {
     let parsed_merge =
         line_based_merge_parsed(contents_base, contents_left, contents_right, settings);
@@ -58,7 +59,13 @@ pub(crate) fn line_based_merge_with_duplicate_signature_detection(
         let arena = Arena::new();
         let ref_arena = Arena::new();
 
-        let tree = AstNode::parse(contents, lang_profile, &arena, &ref_arena, false);
+        let tree = AstNode::parse_without_truncation(
+            contents,
+            lang_profile,
+            &arena,
+            &ref_arena,
+            semistructured,
+        );
 
         tree.map_or(true, AstNode::has_signature_conflicts)
     };
@@ -125,6 +132,7 @@ func foo(){}"#;
             contents_right,
             &DisplaySettings::default(),
             lang_profile,
+            false,
         );
 
         assert_eq!(&merge.contents, contents_expected);

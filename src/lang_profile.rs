@@ -149,13 +149,17 @@ impl LangProfile {
             .find(|cr| cr.parent_type == ParentType::ByGrammarName(grammar_type))
     }
 
+    /// The signature definition for this type of nodes, if any.
+    /// Definitions marked as [`SignatureDefinition::semistructured_only`] are only returned
+    /// for semistructured merges.
     pub(crate) fn find_signature_definition_by_grammar_name(
         &self,
         grammar_name: &str,
+        semistructured: bool,
     ) -> Option<&SignatureDefinition> {
-        self.signatures
-            .iter()
-            .find(|sig_def| sig_def.node_type == grammar_name)
+        self.signatures.iter().find(|sig_def| {
+            sig_def.node_type == grammar_name && (semistructured || !sig_def.semistructured_only)
+        })
     }
 
     /// Should this node type be treated as atomic?
