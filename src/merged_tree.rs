@@ -521,6 +521,21 @@ impl<'a> MergedTree<'a> {
             MergedTree::Conflict { .. } 
             | MergedTree::CommutativeChildSeparator { .. } => None,
         }?;
+        // PROTÓTIPO (bug A): a assinatura de um nó truncado vem das partes guardadas no parse,
+        // e não dos filhos (que um nó truncado não tem)
+        if let MergedTree::ExactTree { node, .. }
+        | MergedTree::LineBasedMerge { node, .. }
+        | MergedTree::TextuallyMerged { node, .. } = self
+        {
+            let rep = node.as_representative().node;
+            if rep.is_semistructured()
+                && rep.children.is_empty()
+                && rep.lang_profile.truncation_node_kinds.contains(rep.grammar_name)
+                && let Some(sig) = rep.signature()
+            {
+                return Some(sig);
+            }
+        }
         let signature = definition.extract_signature_from_merged_node(self, class_mapping);
         Some(signature)
     }

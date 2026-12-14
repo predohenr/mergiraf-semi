@@ -15,7 +15,6 @@ use crate::{
     multimap::MultiMap,
     pcs::{PCSNode, Revision},
     settings::DisplaySettings,
-    textual_merge::{DiffyMerger, TextualMergeResult, TextualMerger},
     TextualMergeStrategy,
 };
 
@@ -313,129 +312,40 @@ impl<'a, 'b> TreeBuilder<'a, 'b> {
         log_state: &mut Option<LogState<'a>>,
     ) -> Result<MergedTree<'a>, String> {
 
-        if let (Some(textual_merger), PCSNode::Node {node: leader, .. }) = (self.semistructured_strategy, node) {
+        // PROTÓTIPO (avaliação): sem TextuallyMerged. Nós truncados viram nós exatos quando o texto
+        // não mudou ou só um lado mudou, e line-based merge (como o fallback do Mergiraf) quando os
+        // dois lados mudaram de formas diferentes.
+        if let (Some(_textual_merger), PCSNode::Node {node: leader, .. }) = (self.semistructured_strategy, node) {
             if leader.lang_profile().truncation_node_kinds.contains(leader.grammar_name()) {
-                let revisions = self.class_mapping.revision_set(&leader);
-
-                //node in both left and right
-                if revisions.contains(Revision::Left) && revisions.contains(Revision::Right){
-                    let left_node = self.class_mapping.node_at_rev(&leader, Revision::Left)
-                        .ok_or_else(|| "Truncated note not found on Left revision".to_string())?;
-                    let right_node = self.class_mapping.node_at_rev(&leader, Revision::Right)
-                        .ok_or_else(|| "Truncated note not found on Right revision".to_string())?;
-                    
-                    if let Some(base_node) = self.class_mapping.node_at_rev(&leader, Revision::Base) {
-
-                        let left_text = left_node.source;
-                        let right_text = right_node.source;
-                        let base_text = base_node.source;
-
-                        if left_text == right_text {
-                            return Ok(MergedTree::TextuallyMerged{
-                                node: leader,
-                                content: left_text.to_string(),
-                                has_conflict: false,
-                            });
+                let base = self.class_mapping.node_at_rev(&leader, Revision::Base);
+                let left = self.class_mapping.node_at_rev(&leader, Revision::Left);
+                let right = self.class_mapping.node_at_rev(&leader, Revision::Right);
+                // nó exato com todas as revisões em que o texto é igual a `text`
+                let exact_with = |text: &str| {
+                    let mut set: Option<RevisionNESet> = None;
+                    for (rev, n) in [(Revision::Base, base), (Revision::Left, left), (Revision::Right, right)] {
+                        if let Some(n) = n && n.source == text {
+                            set = Some(match set { None => RevisionNESet::singleton(rev), Some(s) => s.with(rev) });
                         }
-
-                        if right_text == base_text {
-                            return Ok(MergedTree::TextuallyMerged{
-                                node: leader,
-                                content: left_text.to_string(),
-                                has_conflict: false,
-                            });
-                        }
-
-                        if left_text == base_text {
-                            return Ok(MergedTree::TextuallyMerged{
-                                node: leader,
-                                content: right_text.to_string(),
-                                has_conflict: false,
-                            })
-                        }
-
-                        //node in base
-                        let merger: Box<dyn TextualMerger> = match textual_merger {
-                            TextualMergeStrategy::Diff3 => Box::new(DiffyMerger),
-                            //add other diff strategies here
-                        };
-
+                    }
+                    MergedTree::new_exact(leader, set.expect("text taken from a present revision"), self.class_mapping)
+                };
+                let result = match (base, left, right) {
+                    (_, Some(l), Some(r)) if l.source == r.source => exact_with(l.source),
+                    (Some(b), Some(l), Some(r)) if r.source == b.source => exact_with(l.source),
+                    (Some(b), Some(l), Some(r)) if l.source == b.source => exact_with(r.source),
+                    (_, Some(_), Some(_)) => {
                         let diffy_start = std::time::Instant::now();
-
-                        let text_result = merger.merge(base_node.source, left_node.source, right_node.source);
-        
+                        let merged = MergedTree::line_based_local_fallback_for_revnode(leader, self.class_mapping, self.settings);
                         visiting_state.textual_merge_time += diffy_start.elapsed();
                         visiting_state.diffy_calls += 1;
-
-                        let merged_node = match text_result {
-                            TextualMergeResult::Success(content) => 
-                                MergedTree::TextuallyMerged {
-                                    node: leader,
-                                    content,
-                                    has_conflict: false,
-                            },
-                            TextualMergeResult::Conflict(conflict_content) => {
-                                info!(
-                                    "[SEMI] textual (diff3) conflict in the truncated node {}",
-                                    describe_leader(&leader, self.class_mapping)
-                                );
-                                MergedTree::TextuallyMerged {
-                                    node: leader,
-                                    content: conflict_content,
-                                    has_conflict: true,
-                                }
-                            }
-                        };
-        
-                        return Ok(merged_node);
-                    } else {
-                        if left_node.source == right_node.source {
-                            return Ok(MergedTree::TextuallyMerged {
-                                node: leader,
-                                content: left_node.source.to_string(),
-                                has_conflict: false,
-                            });
-                        }
-
-                        //node not in base but left and right differ
-                        info!(
-                            "[SEMI] add/add conflict: the truncated node {} was added with different \
-                            contents in Left and Right",
-                            describe_leader(&leader, self.class_mapping)
-                        );
-                        return Ok(MergedTree::Conflict {
-                            base: vec![], 
-                            left: vec![left_node],
-                            right: vec![right_node],
-                        });
+                        merged
                     }
-                } else {
-                    //node only in left or right
-                    let rev = if let Some(_) = self.class_mapping.node_at_rev(&leader, Revision::Left) {
-                        Revision::Left
-                    } else if let Some(_) = self.class_mapping.node_at_rev(&leader, Revision::Right) {
-                        Revision::Right
-                    } else {
-                        info!(
-                            "[SEMI] [WARN] Truncated node {:?} has revision set {:?} but no mapped nodes \
-                            in Left or Right: it is removed.",
-                            leader.grammar_name(),
-                            revisions
-                        );
-                        return Ok(MergedTree::TextuallyMerged {
-                            node: leader,
-                            content: String::new(), //just a delete
-                            has_conflict: false,
-                        });
-                    };
-                    let node_to_add = self.class_mapping.node_at_rev(&leader, rev).unwrap();
-
-                    return Ok(MergedTree::TextuallyMerged {
-                        node: leader,
-                        content: node_to_add.source.to_string(), //addition only in left or right
-                        has_conflict: false,
-                    });
-                }
+                    (_, Some(p), None) | (_, None, Some(p)) => exact_with(p.source),
+                    (Some(b), None, None) => exact_with(b.source),
+                    (None, None, None) => unreachable!("node in no revision"),
+                };
+                return Ok(result);
             }
         }
 
@@ -1107,59 +1017,22 @@ impl<'a, 'b> TreeBuilder<'a, 'b> {
             .map(|(revnode, _)| revnode)
             .collect();
 
-        let merged: Vec<_> = if self.semistructured_strategy.is_some() {
-            // The merged elements, in a deterministic order: the left elements that were not
-            // removed on the right, followed by the elements added on the right.
-            // Collecting them into a `HashSet` instead would make the order (and so the merge
-            // output) depend on the hasher's random seed, i.e. vary from one run to the next.
-            let mut seen = FxHashSet::default();
-            let merged_in_order: Vec<Leader<'a>> = left_seq
-                .iter()
-                .filter(|n| !right_removed_and_not_modified.contains(n))
-                .chain(right_seq.iter().filter(|n| !base_leaders.contains(n)))
-                .copied()
-                .filter(|n| seen.insert(*n))
-                .collect();
-
-            let to_pos_map = |seq: &Vec<Leader<'a>>| -> HashMap<Leader<'a>, usize> {
-                let mut m = HashMap::with_capacity(seq.len());
-                for (i, l) in seq.iter().enumerate() {
-                    m.entry(*l).or_insert(i);
-                }
-                m
-            };
-
-            let pos_r = to_pos_map(&right_seq);
-            let pos_l = to_pos_map(&left_seq);
-            let pos_b = to_pos_map(&base_seq);
-
-            // the sort is stable, so any ties keep the deterministic order above
-            let mut v = merged_in_order;
-
-            v.sort_by_key(|l| {(
-                pos_r.get(l).copied().unwrap_or(usize::MAX),
-                pos_l.get(l).copied().unwrap_or(usize::MAX),
-                pos_b.get(l).copied().unwrap_or(usize::MAX),
-            )});
-
-            v
-        } else {
-            // upstream Mergiraf: apply the symmetric difference between the base and right lists
-            // to the left list
-            let left_added: HashSet<_> = left_seq
-                .iter()
-                .filter(|x| !base_leaders.contains(x))
-                .collect();
-            let right_added = right_seq
-                .iter()
-                .filter(|x| !base_leaders.contains(x) && !left_added.contains(x));
-            left_seq
-                .iter()
-                .filter(|n| !right_removed_and_not_modified.contains(n))
-                .chain(right_added)
-                .copied()
-                .collect()
-        };
+        // Same order as upstream Mergiraf, in both modes: the left list without the elements
+        // removed on the right (and not modified on the left), followed by the elements added
+        // on the right only, in the right order.
+        let left_added: HashSet<_> = left_seq
+            .iter()
+            .filter(|x| !base_leaders.contains(x))
+            .collect();
+        let right_added = right_seq
+            .iter()
+            .filter(|x| !base_leaders.contains(x) && !left_added.contains(x));
+        let merged: Vec<_> = left_seq
+            .iter()
+            .filter(|n| !right_removed_and_not_modified.contains(n))
+            .chain(right_added)
+            .copied()
+            .collect();
 
         debug!("{pad}merged leaders: {}", merged.iter().format(", "));
 
@@ -1511,6 +1384,24 @@ impl<'a, 'b> TreeBuilder<'a, 'b> {
         target_revision: Revision,
         modifying_revision: Revision,
     ) -> Option<HashSet<Leader<'a>>> {
+        // Semistructured merge: a truncated node is a leaf whose content is text, and it can be
+        // matched to a version with a different text (see the tree matcher). It is modified if
+        // its text differs from the base one, in which case it covers itself.
+        if self.semistructured_strategy.is_some()
+            && let MergedTree::ExactTree { node, .. }
+            | MergedTree::LineBasedMerge { node, .. }
+            | MergedTree::TextuallyMerged { node, .. } = tree
+            && node.lang_profile().truncation_node_kinds.contains(node.grammar_name())
+        {
+            let base = self.class_mapping.node_at_rev(node, Revision::Base);
+            let modified = self.class_mapping.node_at_rev(node, modifying_revision);
+            return Some(match (base, modified) {
+                (Some(base), Some(modified)) if base.source != modified.source => {
+                    HashSet::from([*node])
+                }
+                _ => HashSet::new(),
+            });
+        }
         match tree {
             MergedTree::ExactTree { revisions, .. } if revisions.contains(Revision::Base) => {
                 // the given tree has no changes given that it can be output as the base revision,

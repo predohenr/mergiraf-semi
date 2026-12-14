@@ -55,19 +55,14 @@ pub fn three_way_merge<'a>(
     );
 
     // create a classmapping
-    let mut class_mapping = create_class_mapping(
+    // The class mapping is built exactly as in Mergiraf, in both modes: in semistructured mode,
+    // truncated nodes are paired by signature by the tree matcher itself (see
+    // `TreeMatcher::match_truncated_nodes_by_signature`).
+    let class_mapping = create_class_mapping(
         &base_left_matching,
         &base_right_matching,
         &left_right_matching,
-        semistructured.is_some(),
     );
-
-    if semistructured.is_some() {
-        class_mapping.populate_from_ast(Revision::Base, base);
-        class_mapping.populate_from_ast(Revision::Left, left);
-        class_mapping.populate_from_ast(Revision::Right, right);
-        class_mapping.unify_concurrent_additions();
-    }
 
     // convert all the trees to PCS triples
     let (changeset, base_changeset) =
@@ -180,14 +175,9 @@ fn create_class_mapping<'a>(
     base_left_matching: &DetailedMatching<'a>,
     base_right_matching: &DetailedMatching<'a>,
     left_right_matching: &DetailedMatching<'a>,
-    semistructured: bool,
 ) -> ClassMapping<'a> {
     let start = Instant::now();
-    let mut class_mapping = if semistructured {
-        ClassMapping::new_semistructured()
-    } else {
-        ClassMapping::new()
-    };
+    let mut class_mapping = ClassMapping::new();
     class_mapping.add_matching(
         &base_left_matching.exact,
         Revision::Base,

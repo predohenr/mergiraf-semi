@@ -1,5 +1,6 @@
 use itertools::Itertools;
-use log::debug;
+use log::{debug, info};
+use rustc_hash::FxHashMap;
 use std::{
     cmp::{Ordering, min},
     collections::HashSet,
@@ -69,9 +70,12 @@ impl TreeMatcher {
         debug!("matching took {:?}", start.elapsed());
         let mut full = matching;
         let container = container_matching.translate(left, right);
-        let recovery = recovery_matches.translate(left, right);
+        let mut recovery = recovery_matches.translate(left, right);
         full.add_matching(&container);
         full.add_matching(&recovery);
+        if left.is_semistructured() {
+            Self::match_truncated_nodes_by_signature(left, &mut full, &mut recovery);
+        }
         DetailedMatching {
             full,
             exact: exact_matching,
@@ -278,6 +282,77 @@ impl TreeMatcher {
         }
         matching.add(left, right);
         container_matching.add(left, right);
+    }
+
+    /// Semistructured merge: a truncated node is a leaf whose content is text, so the passes
+    /// above only pair two truncated nodes when their texts are identical. Like in other
+    /// semistructured merge tools, declarations should instead be identified by their signature:
+    /// for each pair of matched nodes, this pairs their truncated children that are still
+    /// unmatched and that have the same type and signature, when that signature is unique among
+    /// the unmatched truncated children on each side.
+    fn match_truncated_nodes_by_signature<'a>(
+        left: &'a AstNode<'a>,
+        matching: &mut Matching<'a>,
+        recovery_matching: &mut Matching<'a>,
+    ) {
+        let key = |node: &'a AstNode<'a>| {
+            if node.children.is_empty()
+                && node.lang_profile.truncation_node_kinds.contains(node.grammar_name)
+            {
+                node.signature().map(|signature| (node.grammar_name, signature))
+            } else {
+                None
+            }
+        };
+        let matched_pairs: Vec<_> = left
+            .dfs()
+            .filter_map(|l| matching.get_from_left(l).map(|r| (l, r)))
+            .collect();
+        let mut paired = 0;
+        for (parent_left, parent_right) in matched_pairs {
+            let mut unmatched_left: FxHashMap<_, Vec<&'a AstNode<'a>>> = FxHashMap::default();
+            for child in &parent_left.children {
+                if matching.get_from_left(child).is_none()
+                    && let Some(k) = key(child)
+                {
+                    unmatched_left.entry(k).or_default().push(*child);
+                }
+            }
+            if unmatched_left.is_empty() {
+                continue;
+            }
+            let mut unmatched_right: FxHashMap<_, Vec<&'a AstNode<'a>>> = FxHashMap::default();
+            for child in &parent_right.children {
+                if matching.get_from_right(child).is_none()
+                    && let Some(k) = key(child)
+                {
+                    unmatched_right.entry(k).or_default().push(*child);
+                }
+            }
+            // pair in the order of the children on the left, for determinism
+            for child in &parent_left.children {
+                let Some(k) = key(child) else { continue };
+                if let (Some([l]), Some([r])) = (
+                    unmatched_left.get(&k).map(Vec::as_slice),
+                    unmatched_right.get(&k).map(Vec::as_slice),
+                ) && l == child
+                    && l.lang_profile == r.lang_profile
+                    && matching.get_from_left(l).is_none()
+                    && matching.get_from_right(r).is_none()
+                {
+                    // `Matching::can_be_matched` refuses to pair two leaves with different
+                    // texts, because Mergiraf has no way to merge their contents. Truncated nodes
+                    // are leaves whose contents are merged textually in semistructured mode, so
+                    // that restriction does not apply to them.
+                    matching.add(l, r);
+                    recovery_matching.add(l, r);
+                    paired += 1;
+                }
+            }
+        }
+        if paired > 0 {
+            info!("[SEMI] {paired} truncated node(s) paired by signature");
+        }
     }
 
     /// Poor man's approximation of the RTED matching above, which has linear complexity in the size of
